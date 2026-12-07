@@ -18,8 +18,17 @@ def emit(**message):
     PROTOCOL.flush()
 
 
-def exit_with_parent():
-    sys.stdin.read()
+RUNNING = threading.Event()
+RUNNING.set()
+
+
+def listen_to_parent():
+    for line in sys.stdin:
+        command = line.strip()
+        if command == "pause":
+            RUNNING.clear()
+        elif command == "resume":
+            RUNNING.set()
     os._exit(1)
 
 
@@ -65,7 +74,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     args = parser.parse_args()
 
-    threading.Thread(target=exit_with_parent, daemon=True).start()
+    threading.Thread(target=listen_to_parent, daemon=True).start()
 
     import torch
     torch.set_num_threads(max(1, args.threads))
@@ -92,6 +101,10 @@ def main():
     device_reported = False
 
     for index, path in enumerate(files):
+        if not RUNNING.is_set():
+            emit(type="paused")
+            RUNNING.wait()
+            emit(type="resumed")
         try:
             predictions = model.predict([path], **options)
             starts = predictions.index.get_level_values("start_time").to_numpy(dtype="float64")

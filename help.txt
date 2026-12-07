@@ -44,7 +44,7 @@ Q: Detection says it needs a Mac with Apple silicon.
 Detection does not work on older Intel Macs. To run detections, use a Mac with an M1 chip or newer, or a Windows or Linux computer.
 
 Q: Can I use my computer while detections run?
-Yes, but detection will go slower. You can press Cancel at any time and start again later. If detection is particularly slow, we recommend running it at night when you are not using your computer.
+Yes, but detection will go slower. You can press Pause at any time and Resume when you are ready. If detection is particularly slow, we recommend running it at night when you are not using your computer.
 
 Q: Where are my results saved?
 In the save folder shown on the Detect Species tab, which is "Documents/SoundscapeResults". Press Show upload folder when it is done.

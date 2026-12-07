@@ -133,9 +133,14 @@
     #recordings-path, #output-path, .path { margin-left: 10px; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
     #output-path.error { color: var(--error); }
     #show-folder { display: none; margin-top: 10px; }
+    #show-log { display: block; margin-top: 10px; }
+    #show-log[hidden] { display: none; }
+    .run-buttons { display: flex; gap: 8px; align-items: center; }
     progress { display: none; width: 320px; margin-top: 16px; }
     .step { margin-bottom: 18px; }
     progress.running { display: block; }
+    progress.paused { opacity: 0.5; }
+    #pause-button[hidden] { display: none; }
     #faq details { margin-bottom: 8px; padding: 8px 12px; border: 1px solid #c3ccd3; border-radius: 6px; background: #fff; }
     #faq summary { font-weight: 600; cursor: pointer; }
     #faq p { margin: 8px 0 0; user-select: text; }
@@ -291,14 +296,20 @@
         <p id="offline-warning" hidden>Not signed in: generated results will NOT be accepted by the webportal.</span></p>
         <div id="devices"></div>
         <div id="estimate"></div>
-        <button id="analyze-button" class="primary" disabled>Run detections</button>
+        <div class="run-buttons">
+            <button id="analyze-button" class="primary" disabled>Run detections</button>
+            <button id="pause-button" class="secondary" hidden>Pause</button>
+        </div>
         <progress id="analyze-progress" max="1" value="0"></progress>
         <p id="analyze-status" class="status"></p>
         <button id="show-folder" class="secondary">Show upload folder</button>
+        <button id="show-log" class="secondary" hidden>Show error details</button>
     </section>
     <section id="help">
         <h2>Help</h2>
         <div id="faq"></div>
+        <button id="open-log" class="link">Open the detection error log</button>
+        <p id="open-log-status" class="check"></p>
     </section>
 </main>
 <script>
@@ -853,12 +864,39 @@
         if (!folder) return;
         recordingsFolder = folder;
         recordingsPath.textContent = folder;
+        analyzeButton.textContent = 'Run detections';
         updateAnalyzeButton();
         scanRecordings();
     });
 
+    const pauseButton = document.getElementById('pause-button');
+    let paused = false;
+
+    function showPaused (value) {
+        paused = value;
+        pauseButton.textContent = paused ? 'Resume' : 'Pause';
+        analyzeProgress.classList.toggle('paused', paused);
+    }
+
+    pauseButton.addEventListener('click', async () => {
+        pauseButton.disabled = true;
+        const pause = !paused;
+        if (await ipcRenderer.invoke('pause-analysis', pause)) {
+            showPaused(pause);
+            analyzeStatus.textContent = pause ? 'Pausing...' : 'Resuming...';
+        }
+        pauseButton.disabled = false;
+    });
+
     ipcRenderer.on('analysis-progress', (_event, message) => {
-        analyzeProgress.value = message.fraction;
+        if (message.type === 'paused') {
+            if (paused) analyzeStatus.textContent = 'Paused. Press Resume to continue.';
+            return;
+        }
+        if (message.type === 'resumed') return;
+        if (message.type === 'restarting') showPaused(false);
+        else if (paused) return;
+        if (message.fraction !== undefined) analyzeProgress.value = message.fraction;
         analyzeStatus.textContent = message.message;
     });
 
@@ -1179,11 +1217,14 @@
         analyzing = true;
         for (const control of photoControls()) control.disabled = true;
         analyzeButton.textContent = 'Cancel';
+        showPaused(false);
+        pauseButton.hidden = false;
         analyzeProgress.value = 0;
         analyzeProgress.classList.add('running');
         analyzeStatus.className = 'status';
         analyzeStatus.textContent = 'Starting...';
         showFolderButton.style.display = 'none';
+        showLogButton.hidden = true;
 
         const result = await ipcRenderer.invoke('analyze', {
             folder: recordingsFolder,
@@ -1201,7 +1242,9 @@
 
         analyzing = false;
         for (const control of photoControls()) control.disabled = false;
-        analyzeButton.textContent = 'Run detections';
+        analyzeButton.textContent = result.resumable ? 'Continue detections' : 'Run detections';
+        pauseButton.hidden = true;
+        showPaused(false);
         analyzeProgress.classList.remove('running');
         analyzeStatus.textContent = result.message;
         analyzeStatus.className = result.ok ? 'status success' : 'status error';
@@ -1209,10 +1252,19 @@
         speed = await ipcRenderer.invoke('speed');
         updateEstimate();
         showFolderButton.style.display = result.ok ? 'block' : 'none';
+        showLogButton.hidden = !result.log;
         if (result.ok) saveDevices(result.devices);
     });
 
     showFolderButton.addEventListener('click', () => ipcRenderer.invoke('show-folder', resultsFolder));
+
+    const showLogButton = document.getElementById('show-log');
+    showLogButton.addEventListener('click', () => ipcRenderer.invoke('open-error-log'));
+
+    document.getElementById('open-log').addEventListener('click', async () => {
+        const opened = await ipcRenderer.invoke('open-error-log');
+        document.getElementById('open-log-status').textContent = opened ? '' : 'No detection errors have been logged on this computer.';
+    });
 </script>
 </body>
 </html>

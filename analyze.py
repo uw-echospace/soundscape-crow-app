@@ -10,7 +10,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
+import uuid
 import wave
 from collections import defaultdict
 
@@ -59,7 +62,7 @@ STOP_PATTERN = re.compile(r"[Rr]ecording (?:stopped|cancelled)[^.]*? due to ([^.
 
 
 def auto_threads():
-    return max(1, (os.cpu_count() or 1) - 1)
+    return max(1, (os.cpu_count() or 2) // 2)
 
 
 def emit(**message):
@@ -166,8 +169,12 @@ def find_recordings(folder):
         for name in files:
             if name.lower().endswith(".wav") and not name.startswith("."):
                 path = os.path.join(root, name)
-                comment = read_wav_comment(path)
-                start = recording_start(path, comment)
+                try:
+                    comment = read_wav_comment(path)
+                    start = recording_start(path, comment)
+                except Exception:
+                    traceback.print_exc()
+                    continue
                 if start is not None:
                     recordings.append((start, path, comment))
     recordings.sort()
@@ -224,14 +231,30 @@ class Results:
             self.pending[(self.period, folder, time.date(), time.hour)].append((time, quantized[row], detected[row]))
 
     def flush(self):
+        written = []
         for key, rows in self.pending.items():
-            if key not in self.counts:
-                self.counts[key] = np.zeros(len(self.labels[key[1]]), dtype="int64")
-            self.counts[key] += np.sum([d for _, _, d in rows], axis=0)
-            part = os.path.join(self.parts_dir, f"{len(self.parts[key])}_{key[0]}_{key[1]}_{key[2]}_{key[3]:02d}.npz")
-            np.savez(part, times=np.array([(t - EPOCH).total_seconds() for t, _, _ in rows]), scores=np.stack([r for _, r, _ in rows]))
-            self.parts[key].append(part)
+            counts = np.sum([d for _, _, d in rows], axis=0).astype("int64")
+            part = os.path.join(self.parts_dir, uuid.uuid4().hex + ".npz")
+            with open(part, "wb") as f:
+                np.savez(f, times=np.array([(t - EPOCH).total_seconds() for t, _, _ in rows]), scores=np.stack([r for _, r, _ in rows]), counts=counts)
+                f.flush()
+                os.fsync(f.fileno())
+            self.restore(key, part, counts)
+            written.append([key[0], key[1], key[2].isoformat(), key[3], os.path.basename(part)])
         self.pending.clear()
+        return written
+
+    def restore(self, key, part, counts):
+        if key not in self.counts:
+            self.counts[key] = np.zeros(len(self.labels[key[1]]), dtype="int64")
+        self.counts[key] += counts
+        self.parts[key].append(part)
+
+    def drop(self, folder):
+        self.pending.clear()
+        for key in [key for key in self.counts if key[1] == folder]:
+            del self.counts[key]
+            self.parts.pop(key, None)
 
     def hour(self, key):
         loaded = [np.load(part) for part in self.parts[key]]
@@ -239,6 +262,142 @@ class Results:
         scores = np.concatenate([p["scores"] for p in loaded])
         order = np.argsort(times, kind="stable")
         return times[order], scores[order]
+
+
+class Control:
+    def __init__(self, enabled):
+        self.running = threading.Event()
+        self.running.set()
+        self.lock = threading.Lock()
+        self.runner = None
+        if enabled:
+            threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self):
+        for line in sys.stdin:
+            command = line.strip()
+            if command == "pause":
+                self.running.clear()
+            elif command == "resume":
+                self.running.set()
+            else:
+                continue
+            self._tell_runner(command)
+        os._exit(1)
+
+    def _tell_runner(self, command):
+        with self.lock:
+            if self.runner is None:
+                return
+            try:
+                self.runner.write(command + "\n")
+                self.runner.flush()
+            except (OSError, ValueError):
+                pass
+
+    def set_runner(self, stdin):
+        with self.lock:
+            self.runner = stdin
+        if stdin is not None and not self.running.is_set():
+            self._tell_runner("pause")
+
+    def gate(self):
+        if self.running.is_set():
+            return
+        emit(type="paused")
+        self.running.wait()
+        emit(type="resumed")
+
+
+class Journal:
+    def __init__(self, folder):
+        self.folder = folder
+        self.parts_dir = os.path.join(folder, "parts")
+        os.makedirs(self.parts_dir, exist_ok=True)
+        self.path = os.path.join(folder, "journal.jsonl")
+        self.entries = []
+        text = ""
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            for line in text.splitlines():
+                try:
+                    self.entries.append(json.loads(line))
+                except ValueError:
+                    pass
+        self.file = open(self.path, "a", encoding="utf-8")
+        if text and not text.endswith("\n"):
+            self.file.write("\n")
+
+    def add(self, **entry):
+        self.file.write(json.dumps(entry) + "\n")
+        self.file.flush()
+        os.fsync(self.file.fileno())
+        self.entries.append(entry)
+
+    def load_parts(self, parts):
+        loaded = []
+        try:
+            for period, folder, day, hour, name in parts:
+                path = os.path.join(self.parts_dir, name)
+                with np.load(path) as data:
+                    counts = data["counts"].astype("int64")
+                loaded.append(((period, folder, datetime.date.fromisoformat(day), hour), path, counts))
+        except Exception:
+            return None
+        return loaded
+
+    def close(self):
+        self.file.close()
+
+
+KEEP_UNFINISHED_RUNS = 2
+UNFINISHED_RUN_DAYS = 14
+
+
+def run_folder(work_root, fingerprint):
+    os.makedirs(work_root, exist_ok=True)
+    name = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()[:20]
+    others = []
+    for other in os.listdir(work_root):
+        path = os.path.join(work_root, other)
+        if other == name or not os.path.isdir(path):
+            continue
+        journal = os.path.join(path, "journal.jsonl")
+        others.append((os.path.getmtime(journal if os.path.exists(journal) else path), path))
+    for index, (changed, path) in enumerate(sorted(others, reverse=True)):
+        if index >= KEEP_UNFINISHED_RUNS or time.time() - changed > UNFINISHED_RUN_DAYS * 86400:
+            shutil.rmtree(path, ignore_errors=True)
+    return os.path.join(work_root, name)
+
+
+def remove_own_folder(folder):
+    if not os.path.isdir(folder):
+        return
+    for root, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            try:
+                os.chmod(os.path.join(root, name), 0o755 if name in dirs else 0o644)
+            except OSError:
+                pass
+    try:
+        os.chmod(folder, 0o755)
+    except OSError:
+        pass
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def move_into_place(staging, destination):
+    for attempt in range(5):
+        if os.path.exists(destination):
+            raise FileExistsError(f"A results folder with this name already exists: {destination}")
+        try:
+            os.rename(staging, destination)
+            return
+        except OSError:
+            time.sleep(1 + attempt)
+    shutil.copytree(staging, destination)
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def score_batch(models, kind, batch, results, file_start, week):
@@ -294,6 +453,9 @@ class ZooModelError(Exception):
     pass
 
 
+ZOO_ATTEMPTS = 4
+
+
 def to_probabilities(scores, kind):
     if kind == "logits":
         return flat_sigmoid(scores)
@@ -308,9 +470,10 @@ def zoo_label(label, birdnet_names):
     return birdnet_names.get(label, label)
 
 
-def run_zoo_model(zoo, spec, files, results, threads, birdnet_names, report):
+def run_zoo_model(zoo, spec, files, results, threads, birdnet_names, report, control, on_info, on_file):
     folder, threshold = spec["folder"], float(spec["threshold"])
-    failed, done = [], 0
+    done = ok = 0
+    loaded = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="crow-zoo-") as work:
         with open(os.path.join(work, "files.json"), "w", encoding="utf-8") as f:
             json.dump([path for _, path, _ in files], f)
@@ -320,44 +483,67 @@ def run_zoo_model(zoo, spec, files, results, threads, birdnet_names, report):
                  "--out", work, "--threads", str(threads)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            control.set_runner(process.stdin)
             labels, info = None, {}
-            for line in process.stdout:
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if message["type"] == "status":
-                    report(0, f"Loading {spec['name']} (the first time, this downloads the model)...")
-                elif message["type"] == "model":
-                    labels = [zoo_label(label, birdnet_names) for label in message["classes"]]
-                    loaded = time.perf_counter()
-                    info = {"clip_duration_s": message["clip_s"], "versions": message.get("versions", {})}
-                elif message["type"] == "segments":
-                    info.update(clip_duration_s=message["clip_s"], segment_interval_s=message["interval_s"])
-                elif message["type"] == "device":
-                    info["device"] = {"used": message["device"], "gpu": message.get("gpu")}
-                elif message["type"] == "file":
-                    start, _, results.period = files[message["index"]]
-                    with np.load(message["npz"]) as data:
-                        starts, scores = data["starts"], data["scores"].astype("float64")
-                    os.remove(message["npz"])
-                    scores = np.nan_to_num(scores, nan=0.0)
-                    scores = to_probabilities(scores, spec["scores"])
-                    times = [start + datetime.timedelta(seconds=float(offset)) for offset in starts]
-                    results.add(folder, labels, times, scores, scores >= threshold)
-                    results.flush()
-                    done += 1
-                    report(done / len(files), None)
-                elif message["type"] == "file_error":
-                    failed.append(os.path.basename(files[message["index"]][1]))
-                    done += 1
-                    report(done / len(files), None)
+            try:
+                for line in process.stdout:
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if message["type"] == "status":
+                        report(0, f"Loading {spec['name']} (the first time, this downloads the model)...")
+                    elif message["type"] in ("paused", "resumed"):
+                        emit(type=message["type"])
+                    elif message["type"] == "model":
+                        labels = [zoo_label(label, birdnet_names) for label in message["classes"]]
+                        loaded = time.perf_counter()
+                        info = {"clip_duration_s": message["clip_s"], "versions": message.get("versions", {})}
+                        on_info(labels, info)
+                    elif message["type"] == "segments":
+                        info.update(clip_duration_s=message["clip_s"], segment_interval_s=message["interval_s"])
+                        on_info(None, info)
+                    elif message["type"] == "device":
+                        info["device"] = {"used": message["device"], "gpu": message.get("gpu")}
+                        on_info(None, info)
+                    elif message["type"] == "file":
+                        file = files[message["index"]]
+                        try:
+                            start, _, results.period = file
+                            with np.load(message["npz"]) as data:
+                                starts, scores = data["starts"], data["scores"].astype("float64")
+                            scores = np.nan_to_num(scores, nan=0.0)
+                            scores = to_probabilities(scores, spec["scores"])
+                            times = [start + datetime.timedelta(seconds=float(offset)) for offset in starts]
+                            results.add(folder, labels, times, scores, scores >= threshold)
+                            error = None
+                        except Exception as e:
+                            traceback.print_exc()
+                            results.pending.clear()
+                            error = f"{type(e).__name__}: {e}"
+                        if error:
+                            on_file(file, None, error)
+                        else:
+                            on_file(file, results.flush(), None)
+                            ok += 1
+                        try:
+                            os.remove(message["npz"])
+                        except OSError:
+                            pass
+                        done += 1
+                        report(done / len(files), None)
+                    elif message["type"] == "file_error":
+                        on_file(files[message["index"]], None, message.get("error"))
+                        done += 1
+                        report(done / len(files), None)
+            finally:
+                control.set_runner(None)
             process.wait()
-            if labels is None or done - len(failed) == 0:
+            if labels is None:
                 stderr.seek(0)
                 lines = [line.strip() for line in stderr.read().splitlines() if line.strip()]
                 raise ZooModelError(lines[-1] if lines else f"exit code {process.returncode}")
-    return {**info, "files_failed": failed, "compute_s": time.perf_counter() - loaded}
+    return info, ok, time.perf_counter() - loaded
 
 
 def segment_time(seconds):
@@ -641,8 +827,11 @@ def make_read_only(folder):
 
 
 def unreadable_reason(path, error):
-    if os.path.getsize(path) == 0:
-        return "empty_file"
+    try:
+        if os.path.getsize(path) == 0:
+            return "empty_file"
+    except OSError:
+        return "unreadable"
     return "not_16bit_mono" if isinstance(error, SkipError) else "unreadable"
 
 
@@ -688,7 +877,10 @@ def main():
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--zoo", default=None)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--work-root", default=None)
+    parser.add_argument("--control", action="store_true")
     args = parser.parse_args()
+    control = Control(args.control)
     context = json.loads(args.context)
     plan = json.loads(args.plan)
 
@@ -707,12 +899,17 @@ def main():
     if not recordings:
         return emit(type="error", message="No AudioMoth recordings (.WAV files) were found in that folder.")
 
-    readable, records, periods = [], {}, {}
+    readable, records, periods, stamps = [], {}, {}, []
     for start, path, comment in recordings:
         periods[path] = period_of(start)
+        try:
+            details = parse_comment(comment)
+        except Exception:
+            traceback.print_exc()
+            details = parse_comment("")
         record = records[path] = {
             "file": os.path.relpath(path, args.input),
-            "size_bytes": os.path.getsize(path),
+            "size_bytes": None,
             "start_utc": utc(start),
             "end_utc": None,
             "duration_s": None,
@@ -720,9 +917,12 @@ def main():
             "status": "skipped",
             "skip_reason": None,
             "bats_analyzed": False,
-            **parse_comment(comment),
+            **details,
         }
         try:
+            stat = os.stat(path)
+            record["size_bytes"] = stat.st_size
+            stamps.append([record["file"], stat.st_size, stat.st_mtime_ns])
             with wave.open(path, "rb") as wav:
                 if wav.getsampwidth() != 2 or wav.getnchannels() != 1:
                     raise SkipError()
@@ -732,9 +932,24 @@ def main():
             readable.append((start, path, duration))
         except (wave.Error, SkipError, ValueError, EOFError, OSError) as e:
             record["skip_reason"] = unreadable_reason(path, e)
+        except Exception:
+            traceback.print_exc()
+            record["skip_reason"] = "unreadable"
 
     if not readable:
         return emit(type="error", message="None of the recordings could be read.")
+
+    fingerprint = {"format": 1, "app": (context.get("app") or {}).get("version"),
+                   "offline": args.offline, "recordings": stamps,
+                   "places": [[p["location_slug"], p["device_slug"], p.get("from_utc")] for p in plan]}
+    work = run_folder(args.work_root, fingerprint) if args.work_root else tempfile.mkdtemp(prefix="crow-")
+    journal = Journal(work)
+    emit(type="run", folder=work)
+    written = {entry["written"] for entry in journal.entries if "written" in entry}
+
+    for entry in journal.entries:
+        if "writing" in entry and entry["writing"] not in written and entry.get("path"):
+            remove_own_folder(entry["path"])
 
     parts_info = []
     for index, place in enumerate(plan):
@@ -748,7 +963,7 @@ def main():
         if args.offline:
             folder_name = f"NotForUpload_{first_day.isoformat()}_{last_day.isoformat()}"
         destination = os.path.join(args.output, folder_name)
-        if os.path.exists(destination):
+        if os.path.exists(destination) and folder_name not in written:
             return emit(type="error", message=f"A results folder with this name already exists: {destination}. Move or rename it, then try again.")
         if any(info["folder_name"] == folder_name for info in parts_info):
             return emit(type="error", message=f"Two locations would make the same results folder ({folder_name}). Use a different location, AudioMoth, or time.")
@@ -765,82 +980,212 @@ def main():
     threads = args.threads if args.threads > 0 else auto_threads()
     models = Models(args.models, threads)
 
-    parts = tempfile.TemporaryDirectory(prefix="crow-")
-    results = Results(parts.name)
+    results = Results(journal.parts_dir)
+    results.labels[BIRD_MODEL_FOLDER] = models.bird_labels
+    results.labels[BAT_MODEL_FOLDER] = models.bat_labels
+
+    def restore(entry):
+        loaded = journal.load_parts(entry.get("parts") or [])
+        if loaded is None:
+            return False
+        for key, part, counts in loaded:
+            results.restore(key, part, counts)
+        return True
+
+    earlier = {entry["recording"]: entry for entry in journal.entries if entry.get("stage") == "builtin"}
+    continuing = sum(records[path]["file"] in earlier for _, path, _ in readable)
+    if continuing:
+        emit(type="progress", fraction=continuing / len(readable),
+             message=f"Continuing where detection stopped: {continuing} of {len(readable)} recordings were already done.")
+
     analyzed = 0
+    new_audio_s = new_bat_audio_s = 0.0
+    errors = []
     began = time.perf_counter()
-    for index, (start, path, _) in enumerate(readable):
-        message = f"Detecting species in recording {index + 1} of {len(readable)}..."
-        report = lambda fraction: emit(type="progress", fraction=(index + fraction) / len(readable), message=message)
-        results.period = periods[path]
-        try:
-            _, bats_analyzed = analyze_file(models, path, start, results, report)
-        except (wave.Error, SkipError, ValueError, EOFError, OSError) as e:
-            results.pending.clear()
-            records[path]["skip_reason"] = unreadable_reason(path, e)
+    for index, (start, path, duration) in enumerate(readable):
+        record = records[path]
+        entry = earlier.get(record["file"])
+        if entry and restore(entry):
+            if entry["status"] == "analyzed":
+                analyzed += 1
+                record.update(status="analyzed", bats_analyzed=entry["bats_analyzed"])
+            else:
+                record["skip_reason"] = entry["skip_reason"]
             continue
-        results.flush()
+        message = f"Detecting species in recording {index + 1} of {len(readable)}..."
+
+        def report(fraction, index=index, message=message):
+            control.gate()
+            emit(type="progress", fraction=(index + fraction) / len(readable), message=message)
+
+        report(0)
+        results.period = periods[path]
+        failure = None
+        for attempt in range(2):
+            try:
+                _, bats_analyzed = analyze_file(models, path, start, results, report)
+                failure = None
+                break
+            except (wave.Error, SkipError, ValueError, EOFError, OSError) as e:
+                results.pending.clear()
+                failure = e
+                break
+            except Exception as e:
+                traceback.print_exc()
+                results.pending.clear()
+                failure = e
+        if isinstance(failure, (wave.Error, SkipError, ValueError, EOFError, OSError)):
+            record["skip_reason"] = unreadable_reason(path, failure)
+            if not isinstance(failure, OSError):
+                journal.add(stage="builtin", recording=record["file"], status="skipped", skip_reason=record["skip_reason"])
+            continue
+        if failure is not None:
+            record["skip_reason"] = "unreadable"
+            errors.append(f"{record['file']}: {type(failure).__name__}: {failure}")
+            continue
+
+        parts = results.flush()
+        journal.add(stage="builtin", recording=record["file"], status="analyzed", bats_analyzed=bats_analyzed, parts=parts)
         analyzed += 1
-        records[path].update(status="analyzed", bats_analyzed=bats_analyzed)
+        new_audio_s += duration
+        new_bat_audio_s += duration if bats_analyzed else 0
+        record.update(status="analyzed", bats_analyzed=bats_analyzed)
 
     if analyzed == 0:
+        if errors:
+            return emit(type="error", message=f"Detection failed on every recording. The first error was {errors[0]}")
         return emit(type="error", message="None of the recordings could be read.")
 
-    done_records = [r for r in records.values() if r["status"] == "analyzed"]
-    audio_s = sum(r["duration_s"] for r in done_records)
-    timings = [{"model": "builtin", "audio_s": audio_s, "bat_audio_s": sum(r["duration_s"] for r in done_records if r["bats_analyzed"]),
-                "compute_s": time.perf_counter() - began}]
+    timings = []
+    if new_audio_s:
+        timings.append({"model": "builtin", "audio_s": new_audio_s, "bat_audio_s": new_bat_audio_s, "compute_s": time.perf_counter() - began})
 
     zoo = json.loads(args.zoo) if args.zoo else {"models": []}
     extra_models = {}
     files = [(start, path, periods[path]) for start, path, _ in readable if records[path]["status"] == "analyzed"]
+    durations = {path: duration for _, path, duration in readable}
     birdnet_names = {label.split("_")[0]: label for label in models.bird_labels}
     for number, spec in enumerate(zoo["models"], 1):
         def report(fraction, message, number=number, spec=spec):
             emit(type="progress", fraction=fraction, message=message or f"Running {spec['name']} ({number} of {len(zoo['models'])} extra models)...")
-        report(0, None)
+        folder = spec["folder"]
+        stage = f"{folder}@{spec['threshold']}@{zoo.get('zoo_version')}"
+        entries = [entry for entry in journal.entries if entry.get("stage") == stage]
         record = {"name": spec["name"], "source": "bioacoustics-model-zoo", "zoo_model": spec["id"], "zoo_version": zoo.get("zoo_version"),
                   "score_function": {"logits": "sigmoid", "softmax": "softmax"}.get(spec["scores"], "model_output"),
                   "min_confidence": float(spec["threshold"])}
+        finished = next((entry["record"] for entry in entries if "record" in entry), None)
+        if finished and finished["status"] == "failed":
+            extra_models[folder] = finished
+            continue
+
+        info, failed, ok, done = {}, [], 0, set()
+        for entry in entries:
+            if "labels" in entry:
+                results.labels[folder] = entry["labels"]
+            if "info" in entry:
+                info = entry["info"]
+        for entry in entries:
+            if "recording" not in entry or folder not in results.labels:
+                continue
+            if entry.get("error"):
+                failed.append(os.path.basename(entry["recording"]))
+            elif not restore(entry):
+                continue
+            else:
+                ok += 1
+            done.add(entry["recording"])
+        remaining = [file for file in files if records[file[1]]["file"] not in done]
+
+        def on_info(labels, new_info, stage=stage):
+            journal.add(stage=stage, **({"labels": labels} if labels else {}), info=new_info)
+
+        def on_file(file, parts, error, stage=stage):
+            name = records[file[1]]["file"]
+            done.add(name)
+            if error:
+                failed.append(os.path.basename(name))
+                journal.add(stage=stage, recording=name, error=error)
+            else:
+                journal.add(stage=stage, recording=name, parts=parts)
+
+        report(len(done) / len(files), None)
         try:
-            record.update(status="completed", **run_zoo_model(zoo, spec, files, results, threads, birdnet_names, report))
-            timings.append({"model": spec["id"], "audio_s": audio_s, "compute_s": record.pop("compute_s")})
-        except (ZooModelError, OSError) as e:
-            results.pending.clear()
-            for key in [key for key in results.counts if key[1] == spec["folder"]]:
-                del results.counts[key]
+            timed = remaining == files
+            for attempt in range(ZOO_ATTEMPTS):
+                if not remaining:
+                    break
+                before = len(remaining)
+                info, new_ok, compute_s = run_zoo_model(zoo, spec, remaining, results, threads, birdnet_names, report, control, on_info, on_file)
+                ok += new_ok
+                remaining = [file for file in remaining if records[file[1]]["file"] not in done]
+                if timed and attempt == 0 and not remaining and new_ok:
+                    timings.append({"model": spec["id"], "audio_s": sum(durations[path] for _, path, _ in files), "compute_s": compute_s})
+                if remaining and len(remaining) == before and attempt > 0:
+                    on_file(remaining.pop(0), None, "the model stopped while analyzing this recording")
+            for _, path, _ in remaining:
+                on_file((None, path, None), None, "the model stopped before analyzing this recording")
+            if ok == 0:
+                raise ZooModelError("the model could not analyze any of the recordings")
+            record.update(status="completed", **info, files_failed=failed)
+        except Exception as e:
+            if not isinstance(e, (ZooModelError, OSError)):
+                traceback.print_exc()
+            results.drop(folder)
             record.update(status="failed", error=str(e))
-        extra_models[spec["folder"]] = record
+        journal.add(stage=stage, record=record)
+        extra_models[folder] = record
 
     emit(type="progress", fraction=1, message="Writing results...")
-    for index, (place, info) in enumerate(zip(plan, parts_info)):
-        staging = info["destination"] + ".partial"
-        shutil.rmtree(staging, ignore_errors=True)
-        os.makedirs(staging)
-        write_outputs(results, staging, place["location_slug"], index)
-        photo_records = copy_photos(place.get("photos") or {}, staging, info["window"])
-        mine = [r for path, r in records.items() if periods[path] == index]
-        names = {os.path.basename(r["file"]) for r in mine}
-        part_models = {folder: {**m, **({"files_failed": [f for f in m["files_failed"] if f in names]} if "files_failed" in m else {})}
-                       for folder, m in extra_models.items()}
-        part = None
-        if len(plan) > 1:
-            part = {"number": index + 1, "of": len(plan), "from_utc": place.get("from_utc"),
-                    "to_utc": plan[index + 1]["from_utc"] if index + 1 < len(plan) else None,
-                    "folders": [p["folder_name"] for p in parts_info]}
-        if not args.offline:
-            write_meta(os.path.join(staging, "META.TXT"), args, context, place, part, info["folder_name"], mine,
-                       info["first_day"], info["last_day"], photo_records, threads, part_models)
-        os.rename(staging, info["destination"])
-        make_read_only(info["destination"])
-    parts.cleanup()
+    try:
+        for index, (place, info) in enumerate(zip(plan, parts_info)):
+            if info["folder_name"] in written and os.path.exists(info["destination"]):
+                continue
+            staging = info["destination"] + ".partial"
+            shutil.rmtree(staging, ignore_errors=True)
+            os.makedirs(staging, exist_ok=True)
+            write_outputs(results, staging, place["location_slug"], index)
+            photo_records = copy_photos(place.get("photos") or {}, staging, info["window"])
+            mine = [r for path, r in records.items() if periods[path] == index]
+            names = {os.path.basename(r["file"]) for r in mine}
+            part_models = {folder: {**m, **({"files_failed": [f for f in m["files_failed"] if f in names]} if "files_failed" in m else {})}
+                           for folder, m in extra_models.items()}
+            part = None
+            if len(plan) > 1:
+                part = {"number": index + 1, "of": len(plan), "from_utc": place.get("from_utc"),
+                        "to_utc": plan[index + 1]["from_utc"] if index + 1 < len(plan) else None,
+                        "folders": [p["folder_name"] for p in parts_info]}
+            if not args.offline:
+                write_meta(os.path.join(staging, "META.TXT"), args, context, place, part, info["folder_name"], mine,
+                           info["first_day"], info["last_day"], photo_records, threads, part_models)
+            journal.add(writing=info["folder_name"], path=os.path.abspath(info["destination"]))
+            move_into_place(staging, info["destination"])
+            journal.add(written=info["folder_name"])
+            try:
+                make_read_only(info["destination"])
+            except OSError:
+                traceback.print_exc()
+    except OSError as e:
+        traceback.print_exc()
+        return emit(type="error", message=f"The results could not be saved in {args.output} ({e.strerror or e}). "
+                                          "Check there is free space, or choose another save folder, then run detections again. "
+                                          "Recordings that were already checked will not be checked again.")
+    journal.close()
+    shutil.rmtree(work, ignore_errors=True)
 
     emit(type="done", path=parts_info[0]["destination"], paths=[p["destination"] for p in parts_info], analyzed=analyzed, skipped=len(records) - analyzed,
          failed_models=[m["name"] for m in extra_models.values() if m["status"] == "failed"], timings=timings, threads=threads,
+         errors=errors + [f"{m['name']}: {m['error']}" for m in extra_models.values() if m["status"] == "failed"] +
+                [f"{m['name']} could not analyze {', '.join(m['files_failed'])}" for m in extra_models.values() if m.get("files_failed")],
          devices=[{"name": "BirdNET and BattyBirdNET", "device": "cpu", "gpu": None}] +
                  [{"name": m["name"], "device": m["device"]["used"], "gpu": m["device"]["gpu"]}
                   for m in extra_models.values() if m["status"] == "completed" and m.get("device")])
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        traceback.print_exc()
+        emit(type="error", message=f"Detection stopped because of an unexpected error ({type(error).__name__}: {error}).")
+        sys.exit(1)

@@ -417,7 +417,7 @@ function savedThreads () {
 ipcMain.handle('threads', () => {
 
     const cores = os.availableParallelism();
-    return { cores, automatic: Math.max(1, cores - 1), saved: Math.min(savedThreads(), cores) };
+    return { cores, automatic: Math.max(1, Math.floor(cores / 2)), saved: Math.min(savedThreads(), cores) };
 
 });
 
@@ -485,56 +485,163 @@ ipcMain.handle('analyze', async (event, { folder, output, offline = false, place
 
     const sdCard = await sdCardName(folder);
 
+    const runArgs = [...args, '--input', folder, '--output', output, '--plan', JSON.stringify(plan), ...(offline ? ['--offline'] : []),
+        '--models', models, '--threads', String(savedThreads()), ...zooArgs, '--work-root', RUNS_FOLDER(), '--control', '--context', JSON.stringify({
+            app: { name: app.getName(), version: app.getVersion(), platform: process.platform, arch: process.arch },
+            user, notes: String(notes).trim() || null, sd_card_name: sdCard
+        })];
+    const send = (message) => { if (!event.sender.isDestroyed()) event.sender.send('analysis-progress', message); };
+
+    analysisCancelled = false;
+    analysisPaused = false;
+    keepAwake(true);
+
     return new Promise((resolve) => {
 
-        let result = { ok: false, message: 'Detection stopped unexpectedly.' };
-        let stderr = '';
-        let pending = '';
-
-        analysisProcess = spawn(command, [...args, '--input', folder, '--output', output, '--plan', JSON.stringify(plan), ...(offline ? ['--offline'] : []),
-            '--models', models, '--threads', String(savedThreads()), ...zooArgs, '--context', JSON.stringify({
-                app: { name: app.getName(), version: app.getVersion(), platform: process.platform, arch: process.arch },
-                user, notes: String(notes).trim() || null, sd_card_name: sdCard
-            })], { windowsHide: true, env: { ...process.env, ...addonEnv() } });
-
-        const awake = powerSaveBlocker.start('prevent-app-suspension');
-
-        analysisProcess.stdout.on('data', (data) => {
-            pending += data.toString();
-            const lines = pending.split('\n');
-            pending = lines.pop();
-            for (const line of lines) {
-                let message;
-                try { message = JSON.parse(line); } catch { continue; }
-                if (message.type === 'progress') event.sender.send('analysis-progress', message);
-                if (message.type === 'done') {
-                    learnFromRun(message.timings, message.threads);
-                    const failed = message.failed_models && message.failed_models.length ? ' These models could not run and are not included: ' + message.failed_models.join(', ') + '.' : '';
-                    result = { ok: true, path: message.path, message: 'Done! ' + message.analyzed + (message.analyzed === 1 ? ' recording' : ' recordings') + ' checked' + (message.skipped ? ' (' + message.skipped + ' could not be read)' : '') + '. ' + (offline ? 'Your results folder is ready.' : message.paths.length === 1 ? 'Your upload folder is ready.' : 'Your ' + message.paths.length + ' upload folders are ready.') + failed, devices: message.devices || [] };
-                }
-                if (message.type === 'error') result = { ok: false, message: message.message };
-            }
-        });
-
-        analysisProcess.stderr.on('data', (data) => { stderr = (stderr + data.toString()).slice(-2000); });
-
-        analysisProcess.on('error', (err) => { result = { ok: false, message: 'Could not start the detection engine: ' + err.message }; });
-
-        analysisProcess.on('close', (code, signal) => {
-            analysisProcess = null;
-            powerSaveBlocker.stop(awake);
-            if (signal) result = { ok: false, message: 'Detection cancelled.' };
-            else if (!result.ok && code !== 0 && result.message === 'Detection stopped unexpectedly.') result.message += ' ' + stderr.trim().split('\n').pop();
+        let restarts = 0;
+        const finish = (result) => {
+            analysisPaused = false;
+            keepAwake(false);
             resolve(result);
-        });
+        };
+        const cancelled = (resumable) => finish({ ok: false, resumable, message: 'Detection cancelled.' });
+
+        const start = () => {
+
+            let result = null;
+            let stderr = '';
+            let pending = '';
+            let runFolder = null;
+
+            const child = analysisProcess = spawn(command, runArgs, { windowsHide: true, env: { ...process.env, ...addonEnv() } });
+            child.stdin.on('error', () => {});
+
+            child.stdout.on('data', (data) => {
+                pending += data.toString();
+                const lines = pending.split('\n');
+                pending = lines.pop();
+                for (const line of lines) {
+                    let message;
+                    try { message = JSON.parse(line); } catch { continue; }
+                    if (['progress', 'paused', 'resumed'].includes(message.type)) send(message);
+                    if (message.type === 'run') runFolder = message.folder;
+                    if (message.type === 'done') {
+                        learnFromRun(message.timings, message.threads);
+                        const failed = message.failed_models && message.failed_models.length ? ' These models could not run and are not included: ' + message.failed_models.join(', ') + '.' : '';
+                        result = { ok: true, path: message.path, message: 'Done! ' + message.analyzed + (message.analyzed === 1 ? ' recording' : ' recordings') + ' checked' + (message.skipped ? ' (' + message.skipped + ' could not be read)' : '') + '. ' + (offline ? 'Your results folder is ready.' : message.paths.length === 1 ? 'Your upload folder is ready.' : 'Your ' + message.paths.length + ' upload folders are ready.') + failed, devices: message.devices || [], problems: message.errors || [] };
+                    }
+                    if (message.type === 'error') result = { ok: false, message: message.message };
+                }
+            });
+
+            child.stderr.on('data', (data) => { stderr = (stderr + data.toString()).slice(-20000); });
+
+            child.on('error', (err) => { result = { ok: false, message: 'Could not start the detection engine: ' + err.message, cannotStart: true }; });
+
+            child.on('close', (code, signal) => {
+                analysisProcess = null;
+                const resumable = () => {
+                    try {
+                        return Boolean(runFolder) && fs.statSync(path.join(runFolder, 'journal.jsonl')).size > 0;
+                    } catch {
+                        return false;
+                    }
+                };
+                if (analysisCancelled) return cancelled(resumable());
+                if (result && result.ok && result.problems.length) {
+                    result.log = saveErrorLog('Finished, with errors:\n' + result.problems.join('\n') + '\n\n' + stderr, 'finished');
+                    result.message += ' ' + (result.problems.length === 1 ? 'There was an error' : 'There were ' + result.problems.length + ' errors') + ': press Show error details to see what happened.';
+                }
+                if (result && (result.ok || code === 0 || result.cannotStart)) return finish({ ...result, resumable: !result.ok && resumable() });
+
+                const log = saveErrorLog(stderr, signal || code);
+                if (restarts < AUTOMATIC_RESTARTS) {
+                    restarts++;
+                    analysisPaused = false;
+                    keepAwake(true);
+                    send({ type: 'restarting', message: 'Detection stopped unexpectedly. Starting again from where it stopped...' });
+                    setTimeout(() => (analysisCancelled ? cancelled(resumable()) : start()), 3000);
+                    return;
+                }
+                const reason = (result && result.message) || 'Detection stopped unexpectedly (' + errorLine(stderr, code, signal) + ').';
+                finish({ ok: false, log, resumable: resumable(), message: reason + (resumable() ? ' Your progress is saved: press Continue detections to carry on where it stopped.' : ' Press Run detections to try again.') + (log ? ' Press Show error details to see what happened.' : '') });
+            });
+
+        };
+
+        start();
 
     });
 
 });
 
+const RUNS_FOLDER = () => path.join(app.getPath('userData'), 'runs');
+const AUTOMATIC_RESTARTS = 2;
+let analysisCancelled = false;
+let analysisPaused = false;
+let analysisAwake = null;
+
+function keepAwake (on) {
+
+    if (on && analysisAwake === null) analysisAwake = powerSaveBlocker.start('prevent-app-suspension');
+    if (!on && analysisAwake !== null) {
+        powerSaveBlocker.stop(analysisAwake);
+        analysisAwake = null;
+    }
+
+}
+
+function errorLine (stderr, code, signal) {
+
+    const lines = stderr.trim().split('\n').map((line) => line.trim()).filter(Boolean).reverse();
+    const error = lines.find((line) => /^[A-Za-z_][\w.]*(Error|Exception)\b/.test(line)) || lines.find((line) => /Failed to execute script/.test(line));
+    if (error) return error;
+    return signal ? 'stopped by the system with ' + signal : 'exit code ' + code;
+
+}
+
+const ERROR_LOG = () => path.join(app.getPath('logs'), 'detection-error.log');
+
+function saveErrorLog (stderr, code) {
+
+    try {
+        const file = ERROR_LOG();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const entry = '=== ' + new Date().toISOString() + ' CROW ' + app.getVersion() + ' ' + process.platform + '-' + process.arch + ', ' + os.release() + ', exit: ' + code + '\n' + stderr.trim() + '\n\n';
+        const tooBig = fs.existsSync(file) && fs.statSync(file).size > 1e6;
+        (tooBig ? fs.writeFileSync : fs.appendFileSync)(file, entry);
+        return file;
+    } catch {
+        return null;
+    }
+
+}
+
+ipcMain.handle('open-error-log', async () => {
+
+    if (!fs.existsSync(ERROR_LOG())) return false;
+    return (await shell.openPath(ERROR_LOG())) === '';
+
+});
+
 ipcMain.handle('cancel-analysis', () => {
 
+    analysisCancelled = true;
     if (analysisProcess) analysisProcess.kill();
+
+});
+
+ipcMain.handle('pause-analysis', (_event, pause) => {
+
+    if (!analysisProcess) return false;
+    try {
+        analysisProcess.stdin.write(pause ? 'pause\n' : 'resume\n');
+    } catch {
+        return false;
+    }
+    analysisPaused = Boolean(pause);
+    keepAwake(!analysisPaused);
+    return true;
 
 });
 
@@ -1106,7 +1213,7 @@ function confirmStopAnalysis (window) {
         defaultId: 0,
         cancelId: 0,
         message: 'Detection is still running',
-        detail: 'If you quit now, detection will cancel and you will need to start over again.'
+        detail: 'If you quit now, detection will stop.'
     });
     if (choice === 0) return false;
     stopConfirmed = true;
@@ -1114,7 +1221,12 @@ function confirmStopAnalysis (window) {
 
 }
 
-app.on('will-quit', () => { if (analysisProcess) analysisProcess.kill(); });
+app.on('will-quit', () => {
+
+    analysisCancelled = true;
+    if (analysisProcess) analysisProcess.kill();
+
+});
 
 app.on('before-quit', (event) => {
 
